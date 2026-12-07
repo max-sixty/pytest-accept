@@ -29,12 +29,12 @@ repos:
       - id: debug-statements
       - id: mixed-line-ending
   - repo: https://github.com/rbubley/mirrors-prettier
-    rev: v3.10.1
+    rev: v3.10.2
     hooks:
       - id: prettier
         additional_dependencies:
           - prettier
   - repo: https://github.com/crate-ci/typos
-    rev: v1.52.2
+    rev: v1.53.0
     hooks:
       - id: typos
