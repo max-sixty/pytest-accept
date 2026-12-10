@@ -11,13 +11,9 @@ If these APIs are not available, the plugin will disable itself with a warning.
 from __future__ import annotations
 
 import logging
-import re
-import textwrap
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from doctest import DocTestFailure
 from importlib.metadata import PackageNotFoundError, version
-from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -130,6 +126,7 @@ class DoctestChange(Change):
             "test": {
                 "filename": str(self.failure.test.filename),
                 "lineno": self.failure.test.lineno,
+                "docstring": self.failure.test.docstring,
             },
             "example": {
                 "lineno": self.failure.example.lineno,
@@ -146,7 +143,9 @@ class DoctestChange(Change):
 
         failure = SimpleNamespace(
             test=SimpleNamespace(
-                filename=d["test"]["filename"], lineno=d["test"]["lineno"]
+                filename=d["test"]["filename"],
+                lineno=d["test"]["lineno"],
+                docstring=d["test"]["docstring"],
             ),
             example=SimpleNamespace(
                 lineno=d["example"]["lineno"],
@@ -159,40 +158,6 @@ class DoctestChange(Change):
 
 
 # ===== Helper Functions =====
-def _snapshot_start_line(failure: DocTestFailure) -> int:
-    """Calculate the line where doctest snapshot should start"""
-    assert failure.test.lineno is not None
-    return (
-        failure.test.lineno
-        + failure.example.lineno
-        + len(failure.example.source.splitlines())
-    )
-
-
-def _to_doctest_format(output: str) -> str:
-    """Convert a string into a doctest format with <BLANKLINE> markers"""
-    lines = output.splitlines()
-    blankline_sentinel = "<BLANKLINE>"
-    transformed_lines = [line if line else blankline_sentinel for line in lines]
-    # In some pathological cases, really long lines can crash an editor.
-    shortened_lines = [
-        line if len(line) < 1000 else f"{line[:50]}...{line[-50:]}"
-        for line in transformed_lines
-    ]
-    # Again, only for the pathological cases.
-    if len(shortened_lines) > 1000:
-        shortened_lines = shortened_lines[:50] + ["..."] + shortened_lines[-50:]
-    output = "\n".join(shortened_lines)
-    return _redact_volatile(output)
-
-
-def _redact_volatile(output: str) -> str:
-    """Replace some volatile values, like temp paths & memory locations"""
-    mem_locations = re.sub(r" 0x[0-9a-fA-F]+", " 0x...", output)
-    temp_paths = re.sub(r"/tmp/[0-9a-fA-F]+", "/tmp/...", mem_locations)
-    return temp_paths
-
-
 def _apply_assert_changes(
     original: list[str], assert_changes: list[AssertChange]
 ) -> list[str]:
@@ -218,46 +183,6 @@ def _apply_assert_changes(
     return result
 
 
-def _apply_doctest_changes(
-    original: list[str], doctest_changes: list[DoctestChange]
-) -> list[str]:
-    """Apply doctest plugin changes to file content"""
-    # Extract failures and sort by line number
-    failures = [c.failure for c in doctest_changes]
-    failures = sorted(failures, key=lambda x: x.test.lineno or 0)
-
-    if not failures:
-        return original
-
-    result = []
-
-    # Interleave original content with updated doctest outputs
-    first_failure = failures[0]
-    next_start_line = _snapshot_start_line(first_failure)
-    result.extend(original[:next_start_line])
-
-    for current, next_failure in zip_longest(failures, failures[1:]):
-        # Get indentation from the >>> source line of the current example,
-        # not from next_start_line which may be an empty line (issue #296)
-        source_line_idx = current.test.lineno + current.example.lineno
-        match = re.match(r"\s*", original[source_line_idx])
-        existing_indent = match.group() if match else ""
-        snapshot_result = _to_doctest_format(current.got)
-        indented = textwrap.indent(snapshot_result, prefix=existing_indent)
-        result.extend(indented.splitlines())
-
-        current_finish_line = _snapshot_start_line(current) + len(
-            current.example.want.splitlines()
-        )
-        next_start_line = (
-            _snapshot_start_line(next_failure) if next_failure else len(original)
-        )
-
-        result.extend(original[current_finish_line:next_start_line])
-
-    return result
-
-
 # ===== Import hooks from submodules =====
 from .assert_plugin import (
     pytest_assertrepr_compare as assert_assertrepr_compare,
@@ -270,11 +195,12 @@ from .assert_plugin import (
 )
 from .common import atomic_write, get_target_path, has_file_changed, is_accept_mode
 from .doctest_plugin import (
-    pytest_addoption as doctest_addoption,
-)
-from .doctest_plugin import (
+    _apply_doctest_changes,
     pytest_collect_file,
     pytest_runtest_makereport,
+)
+from .doctest_plugin import (
+    pytest_addoption as doctest_addoption,
 )
 
 # Direct exports for simple pass-through hooks

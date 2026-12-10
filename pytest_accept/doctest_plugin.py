@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import ast
+import inspect
 import logging
 import re
+import textwrap
+from dataclasses import dataclass
 from doctest import DocTestFailure
+from itertools import zip_longest
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _pytest.doctest import DoctestItem, MultipleDoctestFailures
@@ -37,8 +43,16 @@ def pytest_runtest_makereport(item, call):
     # Submit failures to unified change collection
     file_changes = item.session.stash.setdefault(file_changes_key, {})
 
-    if isinstance(call.excinfo.value, DocTestFailure):
-        failure = call.excinfo.value
+    exc_value = call.excinfo.value
+    if isinstance(exc_value, DocTestFailure):
+        failures = [exc_value]
+    elif isinstance(exc_value, MultipleDoctestFailures):
+        # Don't include tests that fail because of an error setting the test.
+        failures = [f for f in exc_value.failures if isinstance(f, DocTestFailure)]
+    else:
+        failures = []
+
+    for failure in failures:
         path = Path(failure.test.filename)
         file_changes.setdefault(path, []).append(
             DoctestChange(
@@ -47,28 +61,144 @@ def pytest_runtest_makereport(item, call):
             )
         )
 
-    elif isinstance(call.excinfo.value, MultipleDoctestFailures):
-        for failure in call.excinfo.value.failures:
-            # Don't include tests that fail because of an error setting the test.
-            if isinstance(failure, DocTestFailure):
-                path = Path(failure.test.filename)
-                file_changes.setdefault(path, []).append(
-                    DoctestChange(
-                        priority=2,  # Doctest changes run after assert changes
-                        failure=failure,
-                    )
-                )
-
     return outcome.get_result()
 
 
-def _snapshot_start_line(failure: DocTestFailure) -> int:
-    assert failure.test.lineno is not None
+@dataclass(frozen=True)
+class _DocstringEntry:
+    """Source location and cleaned text of a docstring node in a Python module."""
+
+    span_start: int  # 0-indexed first line of the defining node (or first decorator)
+    lineno: int  # 0-indexed start line of the docstring literal
+    docstring: str  # cleaned docstring text (from ast.get_docstring)
+
+
+def _parse_docstrings(
+    original: list[str], doctest_changes: list[DoctestChange]
+) -> list[_DocstringEntry]:
+    filename = doctest_changes[0].failure.test.filename
+    if not filename or Path(filename).suffix != ".py":
+        return []
+    try:
+        tree = ast.parse("\n".join(original))
+    except SyntaxError:
+        return []
+
+    entries: list[_DocstringEntry] = []
+    for node in ast.walk(tree):
+        if not isinstance(
+            node, ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef
+        ):
+            continue
+        doc = ast.get_docstring(node)
+        if doc is None:
+            continue
+        doc_stmt = node.body[0]
+        assert isinstance(doc_stmt, ast.Expr)
+        if isinstance(node, ast.Module):
+            span_start = 0
+        else:
+            first_line = (
+                node.decorator_list[0].lineno if node.decorator_list else node.lineno
+            )
+            span_start = first_line - 1
+        entries.append(
+            _DocstringEntry(
+                span_start=span_start,
+                lineno=doc_stmt.value.lineno - 1,
+                docstring=doc,
+            )
+        )
+    return entries
+
+
+def _resolve_docstring_lineno(
+    entries: list[_DocstringEntry], failure: DocTestFailure
+) -> int | None:
+    """Resolve the 0-indexed start line of a doctest's docstring via AST.
+
+    stdlib doctest.DocTestFinder._find_lineno has three failure modes:
+    - scans forward from co_firstlineno with a quote-matching regex, falsely matching
+      string literals in multiline signatures (e.g. Literal[...]), decorators, or
+      comments before a module docstring;
+    - locates classes with a first-match regex on the file, misattributing nested
+      classes that share a name;
+    - returns None for functools.cached_property.
+
+    Matching by cleaned docstring text handles all three; the header-to-docstring
+    span fallback handles identical or runtime-templated docstrings (e.g. @doc).
+    """
+    doctest_lineno: int | None = failure.test.lineno
+    # Python 3.13+ dedents __doc__ at compile time, so compare cleaned text.
+    if failure.test.docstring is not None:
+        cleaned = inspect.cleandoc(failure.test.docstring)
+        by_doc = [e for e in entries if e.docstring == cleaned]
+        if len(by_doc) == 1:
+            return by_doc[0].lineno
+
+    # Disambiguate identical or runtime-modified docstrings via the pairwise-disjoint
+    # [span_start, lineno] header-to-docstring intervals.
+    if doctest_lineno is not None:
+        in_span = [e for e in entries if e.span_start <= doctest_lineno <= e.lineno]
+        if len(in_span) == 1:
+            return in_span[0].lineno
+
+    return doctest_lineno
+
+
+def _snapshot_start_line(test_lineno: int, failure: DocTestFailure) -> int:
+    """Calculate the line where doctest snapshot should start"""
     return (
-        failure.test.lineno
-        + failure.example.lineno
-        + len(failure.example.source.splitlines())
+        test_lineno + failure.example.lineno + len(failure.example.source.splitlines())
     )
+
+
+def _apply_doctest_changes(
+    original: list[str], doctest_changes: list[DoctestChange]
+) -> list[str]:
+    """Apply doctest plugin changes to file content"""
+    if not doctest_changes:
+        return original
+
+    entries = _parse_docstrings(original, doctest_changes)
+
+    resolved: list[tuple[int, Any]] = []
+    for change in doctest_changes:
+        test_lineno = _resolve_docstring_lineno(entries, change.failure)
+        assert test_lineno is not None
+        resolved.append((test_lineno, change.failure))
+
+    resolved.sort(key=lambda item: (item[0], item[1].example.lineno))
+
+    result: list[str] = []
+
+    # Interleave original content with updated doctest outputs
+    first_lineno, first_failure = resolved[0]
+    next_start_line = _snapshot_start_line(first_lineno, first_failure)
+    result.extend(original[:next_start_line])
+
+    for (current_lineno, current), next_item in zip_longest(resolved, resolved[1:]):
+        # Get indentation from the >>> source line of the current example,
+        # not from next_start_line which may be an empty line (issue #296)
+        source_line_idx = current_lineno + current.example.lineno
+        match = re.match(r"\s*", original[source_line_idx])
+        existing_indent = match.group() if match else ""
+        snapshot_result = _to_doctest_format(current.got)
+        indented = textwrap.indent(snapshot_result, prefix=existing_indent)
+        result.extend(indented.splitlines())
+
+        current_finish_line = _snapshot_start_line(current_lineno, current) + len(
+            current.example.want.splitlines()
+        )
+        next_start_line = (
+            _snapshot_start_line(next_item[0], next_item[1])
+            if next_item is not None
+            else len(original)
+        )
+
+        result.extend(original[current_finish_line:next_start_line])
+
+    return result
 
 
 def pytest_addoption(parser):
