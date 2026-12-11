@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.1] - 2026-12-10
+
+### Fixed
+
+- Fixed docstring line lookup via AST for multiline signatures (such as
+  `Literal[...]`), decorators, leading comments, duplicate nested class names,
+  and `functools.cached_property` (#344) — thanks to @jorisvandenbossche for
+  reporting (#343)
+- Fixed backslash line continuations and inline `\n` escapes in non-raw
+  docstrings (#345)
+- Fixed in-place `--accept` under `pytest-xdist` by forwarding deterministic
+  SHA-256 file hashes from workers to the controller and skipping file hashing
+  when accept mode is inactive (#345)
+
 ## [0.3.0] - 2026-06-11
 
 ### Changed
