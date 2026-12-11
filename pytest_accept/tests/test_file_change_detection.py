@@ -48,7 +48,9 @@ def test_simple():
     assert pytest_accept.common.has_file_changed(path, session)
 
     # The hash should be different
-    new_hash = hash(path.read_bytes())
+    import hashlib
+
+    new_hash = hashlib.sha256(path.read_bytes()).hexdigest()
     assert new_hash != original_hash
 
 

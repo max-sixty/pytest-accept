@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import ast
 import inspect
+import io
 import logging
 import re
 import textwrap
+import tokenize
 from dataclasses import dataclass
 from doctest import DocTestFailure
 from itertools import zip_longest
@@ -16,6 +18,7 @@ from _pytest.doctest import DoctestItem, MultipleDoctestFailures
 
 from . import DoctestChange, file_changes_key
 from .common import (
+    is_accept_mode,
     track_file_hash,
 )
 
@@ -29,7 +32,8 @@ def pytest_collect_file(file_path, parent):
     """
     Store the hash of the file so we can check if it changed later
     """
-    track_file_hash(file_path, parent.session)
+    if is_accept_mode(parent.config):
+        track_file_hash(file_path, parent.session)
 
 
 @pytest.hookimpl(hookwrapper=True, tryfirst=True)
@@ -66,11 +70,74 @@ def pytest_runtest_makereport(item, call):
 
 @dataclass(frozen=True)
 class _DocstringEntry:
-    """Source location and cleaned text of a docstring node in a Python module."""
+    """Source location, cleaned text, and logical-to-physical line map of a docstring."""
 
     span_start: int  # 0-indexed first line of the defining node (or first decorator)
     lineno: int  # 0-indexed start line of the docstring literal
     docstring: str  # cleaned docstring text (from ast.get_docstring)
+    line_map: list[int]  # logical line offset inside docstring -> 0-indexed file line
+
+
+def _build_line_map(source: str, doc_node: ast.Constant) -> list[int]:
+    """Map 0-indexed logical lines inside a docstring literal to physical file lines.
+
+    Handles backslash line continuations (collapsed into one logical line in __doc__),
+    escaped newlines (expanded into multiple logical lines), and implicitly concatenated
+    string literals.
+    """
+    doc_start = doc_node.lineno - 1
+    raw = ast.get_source_segment(source, doc_node)
+    assert raw is not None
+
+    line_map: list[int] = []
+    at_line_start = True
+    phys_line = doc_start
+    # Wrap in parens so ragged-indented concatenated literals don't emit INDENT/DEDENT.
+    for tok in tokenize.generate_tokens(io.StringIO(f"({raw})").readline):
+        if tok.type != tokenize.STRING:
+            continue
+        phys_line = doc_start + tok.start[0] - 1
+        token_str = tok.string
+        quote_idx = 0
+        while token_str[quote_idx] not in ("'", '"'):
+            quote_idx += 1
+        is_raw = "r" in token_str[:quote_idx].lower()
+        quote = token_str[quote_idx : quote_idx + 3]
+        if quote not in ('"""', "'''"):
+            quote = token_str[quote_idx]
+        body = token_str[quote_idx + len(quote) : -len(quote)]
+
+        i = 0
+        while i < len(body):
+            ch = body[i]
+            if ch == "\n":
+                if at_line_start:
+                    line_map.append(phys_line)
+                phys_line += 1
+                at_line_start = True
+                i += 1
+            elif not is_raw and ch == "\\":
+                nxt = body[i + 1]
+                if nxt == "\n":
+                    phys_line += 1
+                elif nxt == "n":
+                    if at_line_start:
+                        line_map.append(phys_line)
+                    at_line_start = True
+                else:
+                    if at_line_start:
+                        line_map.append(phys_line)
+                        at_line_start = False
+                i += 2
+            else:
+                if at_line_start:
+                    line_map.append(phys_line)
+                    at_line_start = False
+                i += 1
+
+    if at_line_start:
+        line_map.append(phys_line)
+    return line_map
 
 
 def _parse_docstrings(
@@ -79,8 +146,9 @@ def _parse_docstrings(
     filename = doctest_changes[0].failure.test.filename
     if not filename or Path(filename).suffix != ".py":
         return []
+    source = "\n".join(original)
     try:
-        tree = ast.parse("\n".join(original))
+        tree = ast.parse(source)
     except SyntaxError:
         return []
 
@@ -95,6 +163,7 @@ def _parse_docstrings(
             continue
         doc_stmt = node.body[0]
         assert isinstance(doc_stmt, ast.Expr)
+        assert isinstance(doc_stmt.value, ast.Constant)
         if isinstance(node, ast.Module):
             span_start = 0
         else:
@@ -107,15 +176,16 @@ def _parse_docstrings(
                 span_start=span_start,
                 lineno=doc_stmt.value.lineno - 1,
                 docstring=doc,
+                line_map=_build_line_map(source, doc_stmt.value),
             )
         )
     return entries
 
 
-def _resolve_docstring_lineno(
+def _resolve_docstring_entry(
     entries: list[_DocstringEntry], failure: DocTestFailure
-) -> int | None:
-    """Resolve the 0-indexed start line of a doctest's docstring via AST.
+) -> _DocstringEntry | None:
+    """Resolve the AST docstring entry for a doctest failure.
 
     stdlib doctest.DocTestFinder._find_lineno has three failure modes:
     - scans forward from co_firstlineno with a quote-matching regex, falsely matching
@@ -134,22 +204,36 @@ def _resolve_docstring_lineno(
         cleaned = inspect.cleandoc(failure.test.docstring)
         by_doc = [e for e in entries if e.docstring == cleaned]
         if len(by_doc) == 1:
-            return by_doc[0].lineno
+            return by_doc[0]
 
     # Disambiguate identical or runtime-modified docstrings via the pairwise-disjoint
     # [span_start, lineno] header-to-docstring intervals.
     if doctest_lineno is not None:
         in_span = [e for e in entries if e.span_start <= doctest_lineno <= e.lineno]
         if len(in_span) == 1:
-            return in_span[0].lineno
+            return in_span[0]
 
-    return doctest_lineno
+    return None
 
 
-def _snapshot_start_line(test_lineno: int, failure: DocTestFailure) -> int:
-    """Calculate the line where doctest snapshot should start"""
-    return (
-        test_lineno + failure.example.lineno + len(failure.example.source.splitlines())
+def _physical_line(
+    entry: _DocstringEntry | None, failure: DocTestFailure, logical_offset: int
+) -> int:
+    """Convert a 0-indexed logical line offset within a docstring to a physical file line."""
+    if entry is None:
+        assert failure.test.lineno is not None
+        return failure.test.lineno + logical_offset
+    if logical_offset < len(entry.line_map):
+        return entry.line_map[logical_offset]
+    return entry.line_map[-1] + (logical_offset - len(entry.line_map) + 1)
+
+
+def _snapshot_start_line(entry: _DocstringEntry | None, failure: DocTestFailure) -> int:
+    """Calculate the physical line where doctest snapshot output should start"""
+    return _physical_line(
+        entry,
+        failure,
+        failure.example.lineno + len(failure.example.source.splitlines()),
     )
 
 
@@ -162,33 +246,37 @@ def _apply_doctest_changes(
 
     entries = _parse_docstrings(original, doctest_changes)
 
-    resolved: list[tuple[int, Any]] = []
-    for change in doctest_changes:
-        test_lineno = _resolve_docstring_lineno(entries, change.failure)
-        assert test_lineno is not None
-        resolved.append((test_lineno, change.failure))
-
-    resolved.sort(key=lambda item: (item[0], item[1].example.lineno))
+    resolved: list[tuple[_DocstringEntry | None, Any]] = [
+        (_resolve_docstring_entry(entries, change.failure), change.failure)
+        for change in doctest_changes
+    ]
+    resolved.sort(
+        key=lambda item: _physical_line(item[0], item[1], item[1].example.lineno)
+    )
 
     result: list[str] = []
 
     # Interleave original content with updated doctest outputs
-    first_lineno, first_failure = resolved[0]
-    next_start_line = _snapshot_start_line(first_lineno, first_failure)
+    first_entry, first_failure = resolved[0]
+    next_start_line = _snapshot_start_line(first_entry, first_failure)
     result.extend(original[:next_start_line])
 
-    for (current_lineno, current), next_item in zip_longest(resolved, resolved[1:]):
+    for (current_entry, current), next_item in zip_longest(resolved, resolved[1:]):
         # Get indentation from the >>> source line of the current example,
         # not from next_start_line which may be an empty line (issue #296)
-        source_line_idx = current_lineno + current.example.lineno
+        source_line_idx = _physical_line(current_entry, current, current.example.lineno)
         match = re.match(r"\s*", original[source_line_idx])
         existing_indent = match.group() if match else ""
         snapshot_result = _to_doctest_format(current.got)
         indented = textwrap.indent(snapshot_result, prefix=existing_indent)
         result.extend(indented.splitlines())
 
-        current_finish_line = _snapshot_start_line(current_lineno, current) + len(
-            current.example.want.splitlines()
+        current_finish_line = _physical_line(
+            current_entry,
+            current,
+            current.example.lineno
+            + len(current.example.source.splitlines())
+            + len(current.example.want.splitlines()),
         )
         next_start_line = (
             _snapshot_start_line(next_item[0], next_item[1])

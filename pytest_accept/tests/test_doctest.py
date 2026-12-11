@@ -112,8 +112,8 @@ def linebreak():
     Setup:
 
     >>> pytester = getfixture("pytester")
-    >>> pytester.copy_example("linebreak.py")
-    PosixPath('.../pytest_accept.tests.test_doctest.linebreak0/linebreak.py')
+    >>> pytester.copy_example("linebreak.py").name
+    'linebreak.py'
     >>> result = pytester.runpytest("--doctest-modules", "--accept")
     ========================...
     linebreak.py F
@@ -134,9 +134,9 @@ def linebreak():
     FAILED linebreak.py::linebreak.add
     ========================...
 
-    >>> pytest.xfail("The next test fails due to doctest's reporting of linebreaks.")
-
     >>> print((pytester.path / "linebreak.py").read_text())
+    \"\"\"
+    ...
     def add(x, y):
     ...>>> add(1, 1)
     2
@@ -287,3 +287,56 @@ def test_standalone_text_doctest_file(pytester):
     result.assert_outcomes(failed=1)
 
     assert path.read_text() == '# Heading\n"""\n>>> 1 + 1\n2\n\n"""\n'
+
+
+def test_backslash_line_continuations_in_docstring(pytester):
+    """Backslash line continuations, escaped newlines, raw docstrings, and ragged concatenation."""
+    source = (
+        "def with_continuations():\n"
+        '    """\\\n'
+        "    Line one \\\n"
+        "    continued \\\n"
+        "    twice.\n"
+        "    Literal backslash at end \\\\\n"
+        "    Inline escaped\\nnewline.\n"
+        "\n"
+        "    >>> 1 + 1\n"
+        "    99\n"
+        "\n"
+        "    Another \\\n"
+        "    continuation.\n"
+        "\n"
+        "    >>> 2 + 2\n"
+        "    99\n"
+        '    """\n'
+        "    pass\n"
+        "\n"
+        "\n"
+        "def raw_docstring():\n"
+        '    r"""\n'
+        "    Trailing backslash in raw string \\\n"
+        "    is literal, not a continuation.\n"
+        "\n"
+        "    >>> 3 + 3\n"
+        "    99\n"
+        '    """\n'
+        "    pass\n"
+        "\n"
+        "\n"
+        "def ragged_concatenated():\n"
+        '    ("abc\\n"\n'
+        '        "def\\n"\n'
+        '      "ghi\\n")\n'
+        "    pass\n"
+    )
+    path = pytester.makepyfile(continuations=source)
+
+    result = pytester.runpytest("--doctest-modules", "--accept")
+    result.assert_outcomes(failed=2)
+
+    expected = (
+        source.replace(">>> 1 + 1\n    99", ">>> 1 + 1\n    2")
+        .replace(">>> 2 + 2\n    99", ">>> 2 + 2\n    4")
+        .replace(">>> 3 + 3\n    99", ">>> 3 + 3\n    6")
+    )
+    assert path.read_text() == expected

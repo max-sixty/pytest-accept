@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import tempfile
 from collections.abc import Callable
@@ -70,21 +71,26 @@ def get_target_path(
     return source_path
 
 
+def _file_hash(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def track_file_hash(path: Path, session) -> None:
     """Store the hash of a file to detect later changes."""
     file_hashes = session.stash.setdefault(file_hashes_key, {})
-    file_hashes[path] = hash(path.read_bytes())
+    file_hashes[path] = _file_hash(path)
 
 
 def has_file_changed(path: Path, session) -> bool:
     """Check if a file has changed since it was tracked."""
-    file_hashes = session.stash.setdefault(file_hashes_key, {})
+    file_hashes = session.stash.get(file_hashes_key, {})
+    if path not in file_hashes:
+        file_hashes = session.config.stash.get(file_hashes_key, {})
 
     if path not in file_hashes:
         return True  # Unknown file, assume changed for safety
 
-    current_hash = hash(path.read_bytes())
-    return current_hash != file_hashes[path]
+    return _file_hash(path) != file_hashes[path]
 
 
 def is_accept_mode(config) -> bool:
