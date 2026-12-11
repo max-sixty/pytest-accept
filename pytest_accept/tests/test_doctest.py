@@ -144,3 +144,146 @@ def linebreak():
     'abc'
     ...
     """
+
+
+def test_literal_signature_docstring_lineno(pytester):
+    """Regression test for #343: multiline Literal[...] signature before docstring."""
+    source = (
+        "from typing import Literal\n"
+        "\n"
+        "\n"
+        "def func(\n"
+        "    kwarg: Literal[\n"
+        '        "string", "options"\n'
+        '    ] = "string",\n'
+        "):\n"
+        '    """Dummy docstring.\n'
+        "\n"
+        "    Examples\n"
+        "    --------\n"
+        "    >>> l1 = [1, 2, 3]\n"
+        "    >>> len(l1)\n"
+        "    4\n"
+        "\n"
+        '    """\n'
+        "    pass\n"
+    )
+    path = pytester.makepyfile(repro=source)
+
+    result = pytester.runpytest("--doctest-modules", "--accept")
+    result.assert_outcomes(failed=1)
+
+    assert path.read_text() == source.replace("    4\n", "    3\n")
+
+
+def test_docstring_lineno_resolution_variants(pytester):
+    """AST lookup handles module comments, templated/decorated defs, async defs, nested classes, and cached_property."""
+    source = (
+        '# Header comment: "quoted"\n'
+        '"""Module docstring.\n'
+        "\n"
+        ">>> 1 + 1\n"
+        "99\n"
+        '"""\n'
+        "import functools\n"
+        "from typing import Literal\n"
+        "\n"
+        "\n"
+        "def doc(*args, **kwargs):\n"
+        "    def decorator(fn):\n"
+        "        fn.__doc__ = fn.__doc__.format(**kwargs)\n"
+        "        return fn\n"
+        "    return decorator\n"
+        "\n"
+        "\n"
+        "@doc(\n"
+        '    "decorator string",\n'
+        '    klass="GeoSeries",\n'
+        ")\n"
+        "def templated_decorated(\n"
+        "    mode: Literal[\n"
+        '        "a", "b"\n'
+        '    ] = "a",\n'
+        "):\n"
+        '    """Overlay {klass} with multiple failing examples.\n'
+        "\n"
+        "    >>> 2 + 2\n"
+        "    99\n"
+        "    >>> 3 + 3\n"
+        "    99\n"
+        '    """\n'
+        "    pass\n"
+        "\n"
+        "\n"
+        "async def async_fn(\n"
+        "    x: Literal[\n"
+        '        "x"\n'
+        '    ] = "x",\n'
+        "):\n"
+        '    """Async function docstring.\n'
+        "\n"
+        "    >>> 4 + 4\n"
+        "    99\n"
+        '    """\n'
+        "    pass\n"
+        "\n"
+        "\n"
+        "class OuterA:\n"
+        "    class Inner:\n"
+        '        """OuterA.Inner docstring.\n'
+        "\n"
+        "        >>> 5 + 5\n"
+        "        99\n"
+        '        """\n'
+        "\n"
+        "    @functools.cached_property\n"
+        "    def cached(\n"
+        "        self,\n"
+        "    ) -> Literal[\n"
+        '        "c"\n'
+        "    ]:\n"
+        '        """Cached property docstring.\n'
+        "\n"
+        "        >>> 6 + 6\n"
+        "        99\n"
+        '        """\n'
+        '        return "c"\n'
+        "\n"
+        "\n"
+        "class OuterB:\n"
+        "    class Inner:\n"
+        '        """OuterB.Inner docstring.\n'
+        "\n"
+        "        >>> 7 + 7\n"
+        "        99\n"
+        '        """\n'
+    )
+    path = pytester.makepyfile(variants=source)
+
+    result = pytester.runpytest("--doctest-modules", "--accept")
+    result.assert_outcomes(failed=6)
+
+    expected = source
+    for expr, answer in [
+        (">>> 1 + 1\n99", ">>> 1 + 1\n2"),
+        (">>> 2 + 2\n    99", ">>> 2 + 2\n    4"),
+        (">>> 3 + 3\n    99", ">>> 3 + 3\n    6"),
+        (">>> 4 + 4\n    99", ">>> 4 + 4\n    8"),
+        (">>> 5 + 5\n        99", ">>> 5 + 5\n        10"),
+        (">>> 6 + 6\n        99", ">>> 6 + 6\n        12"),
+        (">>> 7 + 7\n        99", ">>> 7 + 7\n        14"),
+    ]:
+        expected = expected.replace(expr, answer)
+
+    assert path.read_text() == expected
+
+
+def test_standalone_text_doctest_file(pytester):
+    """Standalone text doctest files skip AST parsing and update at line 0."""
+    source = '# Heading\n"""\n>>> 1 + 1\n99\n\n"""\n'
+    path = pytester.makefile(".txt", test_doc=source)
+
+    result = pytester.runpytest("--accept", str(path))
+    result.assert_outcomes(failed=1)
+
+    assert path.read_text() == '# Heading\n"""\n>>> 1 + 1\n2\n\n"""\n'

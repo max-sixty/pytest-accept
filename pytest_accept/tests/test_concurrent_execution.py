@@ -212,3 +212,38 @@ def test_f():
         # Verify structure is maintained
         assert "def test_a():" in content
         assert "def test_f():" in content
+
+
+def test_doctest_docstring_resolution_with_xdist(pytester):
+    """Doctest AST line resolution works across xdist worker serialization.
+
+    cached_property has doctest_lineno=None, so resolving it requires test.docstring
+    to survive DoctestChange.to_dict()/from_dict() across xdist workers.
+    """
+    try:
+        import xdist  # noqa: F401
+    except ImportError:
+        pytest.skip("pytest-xdist not installed")
+
+    source = (
+        "import functools\n"
+        "\n"
+        "\n"
+        "class Box:\n"
+        "    @functools.cached_property\n"
+        "    def value(self) -> str:\n"
+        '        """Cached property docstring.\n'
+        "\n"
+        "        >>> 1 + 1\n"
+        "        99\n"
+        '        """\n'
+        '        return "a"\n'
+    )
+    path = pytester.makepyfile(repro_xdist=source)
+
+    result = pytester.runpytest("--doctest-modules", "--accept-copy", "-n", "2")
+    result.assert_outcomes(failed=1)
+
+    new_path = path.parent / (path.name + ".new")
+    assert new_path.exists()
+    assert new_path.read_text() == source.replace("        99\n", "        2\n")
