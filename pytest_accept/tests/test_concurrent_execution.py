@@ -247,3 +247,46 @@ def test_doctest_docstring_resolution_with_xdist(pytester):
     new_path = path.parent / (path.name + ".new")
     assert new_path.exists()
     assert new_path.read_text() == source.replace("        99\n", "        2\n")
+
+
+def test_accept_in_place_with_xdist(pytester):
+    """--accept (in-place) writes updates under xdist and still blocks modified files."""
+    try:
+        import xdist  # noqa: F401
+    except ImportError:
+        pytest.skip("pytest-xdist not installed")
+
+    source = (
+        "def add(a, b):\n"
+        '    """\n'
+        "    >>> add(1, 2)\n"
+        "    99\n"
+        '    """\n'
+        "    return a + b\n"
+        "\n"
+        "\n"
+        "def test_add():\n"
+        "    assert add(2, 3) == 99\n"
+    )
+    path = pytester.makepyfile(test_xdist_inplace=source)
+
+    result = pytester.runpytest("--doctest-modules", "--accept", "-n", "2")
+    result.assert_outcomes(failed=1, passed=1)
+
+    content = path.read_text()
+    assert ">>> add(1, 2)\n    3" in content
+    assert "assert add(2, 3) == 5" in content
+
+    # A file modified during a test under xdist must still be refused
+    changing = (
+        "from pathlib import Path\n"
+        "\n"
+        "def test_mutates_self():\n"
+        "    p = Path(__file__)\n"
+        '    p.write_text(p.read_text() + "\\n# modified\\n")\n'
+        "    assert 1 == 2\n"
+    )
+    changing_path = pytester.makepyfile(test_xdist_changing=changing)
+    result = pytester.runpytest("--accept", "-n", "2", str(changing_path))
+    result.assert_outcomes(passed=1)
+    assert "assert 1 == 2" in changing_path.read_text()

@@ -83,7 +83,7 @@ from . import (
     recent_failure_key,
     session_ref_key,
 )
-from .common import is_accept_mode, track_file_hash
+from .common import is_accept_mode
 
 # Logger
 logger = logging.getLogger(__name__)
@@ -232,19 +232,6 @@ def pytest_sessionstart(session):
     # Patch the assertion rewriter when in accept mode
     if is_accept_mode(session.config):
         _patch_assertion_rewriter()
-
-
-def pytest_collection_modifyitems(session, config, items):
-    """Track file hashes during collection"""
-    if is_accept_mode(session.config):
-        seen_files = set()
-        for item in items:
-            # Different test types (e.g., doctests) may have different attributes
-            if hasattr(item, "fspath") and item.fspath not in seen_files:
-                path = Path(item.fspath)
-                if path.exists():
-                    track_file_hash(path, session)
-                    seen_files.add(item.fspath)
 
 
 # Note: pytest_sessionfinish removed - unified writer handles all file operations

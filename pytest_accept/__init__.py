@@ -32,10 +32,10 @@ logger = logging.getLogger(__name__)
 # ===== StashKey instances =====
 # Using Any type for forward reference - actual type is dict[Path, list[Change]]
 file_changes_key = pytest.StashKey[Any]()
-file_hashes_key = pytest.StashKey[dict[Path, int]]()
+file_hashes_key = pytest.StashKey[dict[Path, str]]()
 
 # ===== xdist communication keys =====
-# These are used as dictionary keys in slaveinput/workeroutput for xdist communication
+# These are used as dictionary keys in workeroutput for xdist communication
 XDIST_FILE_CHANGES_KEY = "file_changes"
 XDIST_FILE_HASHES_KEY = "file_hashes"
 
@@ -188,9 +188,6 @@ from .assert_plugin import (
     pytest_assertrepr_compare as assert_assertrepr_compare,
 )
 from .assert_plugin import (
-    pytest_collection_modifyitems as assert_collection_modifyitems,
-)
-from .assert_plugin import (
     pytest_sessionstart as assert_sessionstart,
 )
 from .common import atomic_write, get_target_path, has_file_changed, is_accept_mode
@@ -205,7 +202,6 @@ from .doctest_plugin import (
 
 # Direct exports for simple pass-through hooks
 pytest_sessionstart = assert_sessionstart
-pytest_collection_modifyitems = assert_collection_modifyitems
 pytest_assertrepr_compare = assert_assertrepr_compare
 pytest_addoption = doctest_addoption
 
@@ -243,16 +239,6 @@ def pytest_configure(config):
 
     doctest_configure(config)
 
-    # This hook runs on both master and workers, so we need to check
-    # if we're a worker by looking for slaveinput (only exists on workers)
-    if hasattr(config, "slaveinput") and XDIST_FILE_HASHES_KEY in config.slaveinput:
-        # Convert string keys back to Path objects
-        serialized_hashes = config.slaveinput[XDIST_FILE_HASHES_KEY]
-        file_hashes = {
-            Path(path_str): hash_val for path_str, hash_val in serialized_hashes.items()
-        }
-        config.stash[file_hashes_key] = file_hashes
-
     # Register xdist hooks only if xdist is available
     if config.pluginmanager.hasplugin("xdist"):
         config.pluginmanager.register(XDistHooks())
@@ -261,20 +247,8 @@ def pytest_configure(config):
 class XDistHooks:
     """Container for xdist-specific hooks that are conditionally registered"""
 
-    def pytest_configure_node(self, node):
-        """xdist hook - send configuration to workers"""
-        # Send file hashes to workers so they can track changes
-        # node.config.stash should always exist in modern pytest
-        if file_hashes_key in node.config.stash:
-            # Convert Path keys to strings for serialization
-            file_hashes = node.config.stash[file_hashes_key]
-            serializable_hashes = {
-                str(path): hash_val for path, hash_val in file_hashes.items()
-            }
-            node.slaveinput[XDIST_FILE_HASHES_KEY] = serializable_hashes
-
     def pytest_testnodedown(self, node, error):
-        """xdist hook - collect file changes from finished workers"""
+        """xdist hook - collect file changes and file hashes from finished workers"""
         # workeroutput may not exist if the worker crashed or didn't report back
         worker_output = getattr(node, "workeroutput", {})
         if XDIST_FILE_CHANGES_KEY in worker_output:
@@ -289,6 +263,14 @@ class XDistHooks:
                 for change_dict in serialized_changes:
                     change = Change.from_dict(change_dict)
                     master_changes.setdefault(path, []).append(change)
+
+        if XDIST_FILE_HASHES_KEY in worker_output:
+            master_hashes = node.config.stash.setdefault(file_hashes_key, {})
+            for path_str, file_hash in worker_output[XDIST_FILE_HASHES_KEY].items():
+                path = Path(path_str)
+                if master_hashes.setdefault(path, file_hash) != file_hash:
+                    # Workers observed different contents for the same file
+                    master_hashes[path] = ""
 
 
 def pytest_sessionfinish(session, exitstatus):
@@ -312,6 +294,13 @@ def pytest_sessionfinish(session, exitstatus):
                     change.to_dict() for change in changes
                 ]
             session.config.workeroutput[XDIST_FILE_CHANGES_KEY] = serializable_changes
+
+            file_hashes = session.stash.get(file_hashes_key, {})
+            session.config.workeroutput[XDIST_FILE_HASHES_KEY] = {
+                str(path): file_hashes[path]
+                for path in file_changes
+                if path in file_hashes
+            }
         return
 
     # We're the master (or running without xdist) - write all changes
@@ -382,5 +371,4 @@ __all__ = [
     "pytest_configure",
     "pytest_collect_file",
     "pytest_assertrepr_compare",
-    "pytest_collection_modifyitems",
 ]
