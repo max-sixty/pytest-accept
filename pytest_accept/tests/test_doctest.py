@@ -112,8 +112,8 @@ def linebreak():
     Setup:
 
     >>> pytester = getfixture("pytester")
-    >>> pytester.copy_example("linebreak.py")
-    PosixPath('.../pytest_accept.tests.test_doctest.linebreak0/linebreak.py')
+    >>> pytester.copy_example("linebreak.py").name
+    'linebreak.py'
     >>> result = pytester.runpytest("--doctest-modules", "--accept")
     ========================...
     linebreak.py F
