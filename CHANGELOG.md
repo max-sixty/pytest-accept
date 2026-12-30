@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.2] - 2026-12-29
+
+### Fixed
+
+- Fixed `--accept` overwriting a trailing blank `...` continuation line and
+  leaving part of the old output behind (#351) — thanks to @DBrotkatze for the
+  fix and @etienneschalk for reporting (#148)
+
 ## [0.3.1] - 2026-12-10
 
 ### Fixed
