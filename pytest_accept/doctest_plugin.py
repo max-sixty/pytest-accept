@@ -228,12 +228,35 @@ def _physical_line(
     return entry.line_map[-1] + (logical_offset - len(entry.line_map) + 1)
 
 
-def _snapshot_start_line(entry: _DocstringEntry | None, failure: DocTestFailure) -> int:
+def _source_line_count(
+    original: list[str],
+    entry: _DocstringEntry | None,
+    failure: DocTestFailure,
+) -> int:
+    """Count logical source lines for a doctest example.
+
+    stdlib doctest.Example.__init__ only appends a trailing newline to `source`
+    when it does not already end with one. When an example ends with a blank PS2
+    continuation line (`...` or `... `), `"\n".join(source_lines)` already ends
+    with `"\n"`, leaving `len(source.splitlines())` short by 1.
+    """
+    count = len(failure.example.source.splitlines())
+    next_phys = _physical_line(entry, failure, failure.example.lineno + count)
+    if next_phys < len(original) and original[next_phys].strip() == "...":
+        count += 1
+    return count
+
+
+def _snapshot_start_line(
+    original: list[str],
+    entry: _DocstringEntry | None,
+    failure: DocTestFailure,
+) -> int:
     """Calculate the physical line where doctest snapshot output should start"""
     return _physical_line(
         entry,
         failure,
-        failure.example.lineno + len(failure.example.source.splitlines()),
+        failure.example.lineno + _source_line_count(original, entry, failure),
     )
 
 
@@ -258,7 +281,7 @@ def _apply_doctest_changes(
 
     # Interleave original content with updated doctest outputs
     first_entry, first_failure = resolved[0]
-    next_start_line = _snapshot_start_line(first_entry, first_failure)
+    next_start_line = _snapshot_start_line(original, first_entry, first_failure)
     result.extend(original[:next_start_line])
 
     for (current_entry, current), next_item in zip_longest(resolved, resolved[1:]):
@@ -275,11 +298,11 @@ def _apply_doctest_changes(
             current_entry,
             current,
             current.example.lineno
-            + len(current.example.source.splitlines())
+            + _source_line_count(original, current_entry, current)
             + len(current.example.want.splitlines()),
         )
         next_start_line = (
-            _snapshot_start_line(next_item[0], next_item[1])
+            _snapshot_start_line(original, next_item[0], next_item[1])
             if next_item is not None
             else len(original)
         )
